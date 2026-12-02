@@ -53,6 +53,7 @@ const initial = () => ({
   version: 2,
   currency: 'RUB',
   categories: defaultCategories(),
+  templates: [],
   transactions: []
 });
 
@@ -76,6 +77,7 @@ function migrate(input) {
     enabled: typeof c.enabled === 'boolean' ? c.enabled : true
   }));
 
+  base.templates = Array.isArray(base.templates) ? base.templates.map(t => ({id:t.id,name:t.name,category:t.category,note:t.note,amount:t.amount})) : [];
   base.transactions = base.transactions.map(t => ({
     id: typeof t.id === 'string' && t.id ? t.id : uid(),
     created: Number.isFinite(t.created) ? t.created : Date.now(),
@@ -88,10 +90,12 @@ function migrate(input) {
     direction: typeof t.direction === 'string' ? t.direction : '',
     note: typeof t.note === 'string' ? t.note : '',
     expectedCompensation: t.type === 'expense' && t.expectedCompensation === true,
+    split: Array.isArray(t.split) ? t.split.map(p=>({id:p.id,name:p.name,amount:p.amount})) : [],
     adjustments: Array.isArray(t.adjustments) ? t.adjustments.map(a => ({
       id: typeof a.id === 'string' && a.id ? a.id : uid(),
       amount: a.amount,
-      date: a.date
+      date: a.date,
+      ...(a.participantId ? {participantId:a.participantId} : {})
     })) : []
   }));
 
@@ -151,7 +155,13 @@ const catIcon = t => catObj(t)?.icon || '📁';
 const catDisplay = t => `${catIcon(t)} ${catName(t)}`;
 const rep = t => (t.adjustments || []).reduce((s, a) => s + a.amount, 0);
 const remain = t => t.amount - rep(t);
-const awaitingCompensation = t => t.type === 'expense' && t.expectedCompensation === true && remain(t) > 0;
+const splitPeople = t => t.split || [];
+const receivedFrom = (t,id) => (t.adjustments||[]).filter(a=>a.participantId===id).reduce((s,a)=>s+a.amount,0);
+const shareRemaining = (t,p) => p.amount-receivedFrom(t,p.id);
+const splitTotal = t => splitPeople(t).reduce((s,p)=>s+p.amount,0);
+const unassignedRefunds = t => (t.adjustments||[]).filter(a=>!a.participantId).reduce((s,a)=>s+a.amount,0);
+const pendingAmount = t => t.type !== 'expense' ? 0 : splitPeople(t).length ? splitPeople(t).reduce((s,p)=>s+shareRemaining(t,p),0) : t.expectedCompensation ? remain(t) : 0;
+const awaitingCompensation = t => pendingAmount(t)>0;
 const types = { expense: 'Расход', debt: 'Долг', income: 'Доход' };
 // Self-contained, matching 24px outline icons; no external assets.
 const outlineIcon = (paths, className = 'nav-icon') => `<svg class="${className}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths}</svg>`;
@@ -231,7 +241,7 @@ function monthlyStats(month, transactions=state.transactions, mode=statsMode) {
     if(t.type==='income') { income+=t.amount; continue; }
     if(t.type!=='expense') continue;
     gross+=t.amount; refunded+=rep(t);
-    if(awaitingCompensation(t)) pending+=remain(t);
+    if(awaitingCompensation(t)) pending+=pendingAmount(t);
     const value=mode==='gross'?t.amount:remain(t);
     days[Number(t.date.slice(8,10))-1]+=value;
     const key=statCatKey(t);
@@ -303,29 +313,68 @@ function categoryOption(c, selected) {
   return `<option value="${esc(c.id)}" ${selected ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`;
 }
 
+// Search, templates and shared expenses. All amounts are integer minor units.
+const searchIcon=outlineIcon('<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>','tool-svg');
+const filterIcon=outlineIcon('<path d="M4 6h16M4 12h16M4 18h16"/><path d="M8 4v4M16 10v4M10 16v4"/>','tool-svg');
+const bookmarkIcon=outlineIcon('<path d="M6 4h12v17l-6-4-6 4z"/>','tool-svg');
+const emptyFilters=()=>({from:'',to:'',category:'all',type:'all',status:'all'});
+let searchOpen=false,filterOpen=false,searchQuery='',homeFilters=emptyFilters();
+const normalize=v=>String(v??'').toLocaleLowerCase('ru').replace(/ё/g,'е').trim();
+function matchesHome(t,q=searchQuery,f=homeFilters){
+  const text=[t.note,t.person,types[t.type],t.type==='expense'?catName(t):'',...splitPeople(t).map(p=>p.name),money(t.amount),String(t.amount/100),money(remain(t)),String(remain(t)/100)].map(normalize).join(' ');
+  const simple=normalize(q);if(simple&&!text.includes(simple)&&!text.replace(/[\s\u00a0\u202f]/g,'').includes(simple.replace(/\s/g,'')))return false;
+  if(f.from&&t.date<f.from||f.to&&t.date>f.to)return false;
+  if(f.type!=='all'&&t.type!==f.type)return false;
+  if(f.category!=='all'&&(t.type!=='expense'||t.category!==f.category))return false;
+  if(f.status!=='all'){
+    if(t.type!=='expense')return false;
+    if(f.status==='pending'&&!awaitingCompensation(t))return false;
+    if(f.status==='partial'&&!(rep(t)>0&&remain(t)>0))return false;
+    if(f.status==='done'&&remain(t)!==0)return false;
+    if(f.status==='normal'&&(rep(t)>0||awaitingCompensation(t)))return false;
+  }
+  return true;
+}
+const filtersActive=()=>Object.entries(homeFilters).some(([k,v])=>v!==emptyFilters()[k]);
+function homeHeader(){const f=homeFilters;const select=(key,values)=>`<select data-home-filter="${key}">${values.map(([v,n])=>`<option value="${esc(v)}" ${f[key]===v?'selected':''}>${esc(n)}</option>`).join('')}</select>`;return `<div class="row home-heading"><h1>Финансы</h1><div class="head-tools"><button class="tool-icon ${searchOpen?'tool-active':''}" data-search-toggle aria-label="Поиск">${searchIcon}</button><button class="tool-icon ${filtersActive()||filterOpen?'tool-active':''}" data-filter-toggle aria-label="Фильтры">${filterIcon}</button></div></div>${searchOpen?`<input id="home-search" type="search" value="${esc(searchQuery)}" placeholder="Название, комментарий, сумма…" aria-label="Поиск операций" autocomplete="off">`:''}${filterOpen?`<div class="card filter-panel"><div class="row"><strong>Фильтры</strong><button data-filter-reset>Сбросить</button></div><div class="grid"><div><label>С даты</label><input type="date" data-home-filter="from" value="${esc(f.from)}"></div><div><label>По дату</label><input type="date" data-home-filter="to" value="${esc(f.to)}"></div></div><label>Тип операции</label>${select('type',[['all','Все'],...Object.entries(types)])}<label>Категория</label>${select('category',[['all','Все категории'],['','Без категории'],...state.categories.map(c=>[c.id,c.icon+' '+c.name])])}<label>Компенсация</label>${select('status',[['all','Любой статус'],['normal','Обычные расходы'],['pending','Должны скомпенсировать'],['partial','Частично возмещено'],['done','Скомпенсировано']])}<button class="primary" data-filter-apply>Показать операции</button></div>`:''}<div id="search-count"></div>`;}
+function updateSearchResults(){const list=$('#home-operations');if(!list)return;const active=searchOpen||filterOpen||filtersActive();const rows=state.transactions.filter(t=>matchesHome(t)).sort((a,b)=>b.date.localeCompare(a.date)||b.created-a.created);$('#home-summary').hidden=active;$('#search-count').innerHTML=active?`<div class="row"><small>Найдено операций: ${rows.length}</small>${filtersActive()?'<button data-filter-reset>Сбросить</button>':''}</div>`:'';list.innerHTML=rows.length?dailyOperations(rows):`<div class="card empty">${active?'Операции не найдены':'Пока нет операций'}</div>`;const btn=$('[data-filter-apply]');if(btn)btn.textContent=`Показать операции (${rows.length})`;}
+document.addEventListener('input',e=>{if(e.target.id==='home-search'){searchQuery=e.target.value;updateSearchResults();}});
+function quickNotes(category,q=''){const notes=new Map();for(const t of state.transactions){if(t.type!=='expense'||t.category!==category||!t.note.trim())continue;const key=normalize(t.note);if(!key.includes(normalize(q)))continue;const old=notes.get(key)||{note:t.note,n:0,latest:''};old.n++;if(t.date>=old.latest){old.latest=t.date;old.note=t.note;}notes.set(key,old);}return [...notes.values()].sort((a,b)=>b.n-a.n||b.latest.localeCompare(a.latest)).slice(0,6).map(x=>x.note);}
+function templateLabel(v){const c=state.categories.find(c=>c.id===v.category);return `${c?c.icon+' '+c.name:'Без категории'}${v.note?' — '+v.note:''}`;}
+function templateSettings(){return state.templates.map(v=>`<button class="item" data-template-edit="${esc(v.id)}"><span class="wrap"><strong>${esc(v.name)}</strong><small>${esc(templateLabel(v))}</small></span><strong>${v.amount===null?'—':money(v.amount)}</strong></button>`).join('')||'<p class="notice">Нет шаблонов. Сохрани часто повторяющиеся расходы.</p>';}
+function entryTemplatePanel(){return `<div class="template-panel"><strong>Шаблоны</strong>${state.templates.filter(v=>!v.category||state.categories.some(c=>c.id===v.category&&c.enabled)).map(v=>`<button type="button" class="item" data-use-template="${esc(v.id)}"><span class="wrap"><strong>${esc(v.name)}</strong><small>${esc(templateLabel(v))}</small></span><strong>${v.amount===null?'—':money(v.amount)}</strong></button>`).join('')||'<p class="notice">Нет доступных шаблонов</p>'}<input id="entry-template-name" placeholder="Название нового шаблона" maxlength="60"><button type="button" id="save-entry-template">Сохранить текущие поля как шаблон</button><small>Пустая сумма — шаблон без фиксированной суммы.</small></div>`;}
+function templateEditor(id){const v=state.templates.find(t=>t.id===id);show(`<div class="row"><h2>${v?'Редактировать шаблон':'Новый шаблон'}</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><form id="template-form"><label>Название</label><input name="name" maxlength="60" required value="${esc(v?.name||'')}"><label>Категория</label><select name="category"><option value="">Без категории</option>${state.categories.map(c=>categoryOption(c,c.id===v?.category)).join('')}</select><label>Комментарий</label><input name="note" value="${esc(v?.note||'')}"><label>Сумма (необязательно)</label><input name="amount" inputmode="decimal" value="${v?.amount==null?'':v.amount/100}"><button class="primary" style="margin-top:16px">Сохранить</button></form>${v?'<button id="remove-template" class="danger">Удалить шаблон</button>':''}`);$('#template-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),name=f.get('name').trim(),raw=f.get('amount').trim(),amount=raw?cents(raw):null;if(!name||amount!==null&&!valid(amount)){alert('Проверь название и сумму');return;}const obj={id:v?.id||uid(),name,category:f.get('category'),note:f.get('note').trim(),amount};if(await change(s=>{const i=s.templates.findIndex(x=>x.id===obj.id);if(i<0)s.templates.push(obj);else s.templates[i]=obj;}))closeModal();};if(v)$('#remove-template').onclick=async()=>{if(confirm('Удалить шаблон?')&&await change(s=>s.templates=s.templates.filter(x=>x.id!==id)))closeModal();};}
+function validateSplit(t){const ps=splitPeople(t),ids=new Set();if(ps.length&&t.type!=='expense')throw Error('Распределение допустимо только для расхода');for(const p of ps){if(typeof p.id!=='string'||!p.id||ids.has(p.id)||typeof p.name!=='string'||!p.name.trim()||!valid(p.amount))throw Error('Некорректная доля');ids.add(p.id);if(receivedFrom(t,p.id)>p.amount)throw Error('Возврат превышает долю');}if(splitTotal(t)+unassignedRefunds(t)>t.amount)throw Error('Доли превышают доступную сумму');if(t.adjustments.some(a=>a.participantId&&!ids.has(a.participantId)))throw Error('Неизвестный участник возврата');}
+function pendingSplitCard(t){return `<div class="shared-pending"><button class="item" data-detail="${esc(t.id)}"><span class="wrap"><strong>${esc(expenseTitle(t))}</strong><small>${datefmt(t.date)} · Совместный расход</small></span><strong>${money(pendingAmount(t))}</strong></button>${splitPeople(t).filter(p=>shareRemaining(t,p)>0).map(p=>`<div class="row shared-person"><span class="wrap">${esc(p.name)}<small> ${money(shareRemaining(t,p))}</small></span><button data-pending-person="${esc(p.id)}" data-pending-transaction="${esc(t.id)}">Вернул</button></div>`).join('')}</div>`;}
+function splitDetail(t){const ps=splitPeople(t);if(!ps.length)return remain(t)>0?'<button id="edit-split" class="split-action">Разделить расход</button>':'';return `<div class="comp-expect"><div class="row"><strong>Совместный расход</strong><button id="edit-split">Изменить</button></div><small>Твоя доля после всех возвратов: ${money(t.amount-unassignedRefunds(t)-splitTotal(t))}</small>${ps.map(p=>`<div class="row shared-person"><div class="wrap"><strong>${esc(p.name)}</strong><small>${shareRemaining(t,p)===0?'Возвращено':`Осталось ${money(shareRemaining(t,p))}`} · Доля ${money(p.amount)}</small></div>${shareRemaining(t,p)>0?`<button data-pay-person="${esc(p.id)}">Вернул</button>`:'<span class="positive">✓</span>'}</div>`).join('')}<small>${pendingAmount(t)?'Должны вернуть: '+money(pendingAmount(t)):'Все участники вернули деньги'}</small></div>`;}
+function splitEditor(id){const t=state.transactions.find(x=>x.id===id);if(!t||t.type!=='expense')return;const locked=t.adjustments.some(a=>a.participantId);if(locked){alert('Чтобы изменить распределение, сначала отмени связанные возвраты в истории операции.');return;}const available=t.amount-unassignedRefunds(t);let mode=splitPeople(t).length?'manual':'equal';let ps=splitPeople(t).length?structuredClone(t.split):[{id:uid(),name:'',amount:0}];const shares=()=>mode==='equal'?ps.map(()=>Math.floor(available/(ps.length+1))):ps.map(p=>cents(String(p.amountInput??p.amount/100)));function capture(){ps.forEach((p,i)=>{p.name=$(`#split-name-${i}`).value;if(mode==='manual')p.amountInput=$(`#split-amount-${i}`).value;});}function refresh(){const a=shares(),sum=a.reduce((s,v)=>s+v,0);$('#split-own').textContent=Number.isFinite(sum)?money(available-sum):'—';$('#split-owed').textContent=Number.isFinite(sum)?money(sum):'—';$('#split-save').disabled=!ps.length||ps.some(p=>!p.name.trim())||a.some(n=>!valid(n))||sum>available;}
+function draw(){const amounts=shares();show(`<div class="row"><h2>Разделить расход</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><div class="hero"><small>${esc(expenseTitle(t))}</small><div class="total">${money(t.amount)}</div>${unassignedRefunds(t)?`<small>Ранее возмещено: ${money(unassignedRefunds(t))}</small>`:''}</div><div class="segments"><button id="split-equal" class="${mode==='equal'?'active':''}">Поровну</button><button id="split-manual" class="${mode==='manual'?'active':''}">Вручную</button></div><div class="row"><strong>Я</strong><strong id="split-own"></strong></div>${ps.map((p,i)=>`<div class="row split-person"><input id="split-name-${i}" placeholder="Имя" value="${esc(p.name)}" maxlength="80">${mode==='manual'?`<input id="split-amount-${i}" inputmode="decimal" aria-label="Доля" value="${esc(p.amountInput??p.amount/100)}">`:`<strong>${money(amounts[i])}</strong>`}<button data-remove-person="${i}" class="danger" aria-label="Удалить участника">−</button></div>`).join('')}<button id="add-person">+ Добавить человека</button><div class="row"><small>Должны вернуть</small><strong class="positive" id="split-owed"></strong></div><button id="split-save" class="primary">Сохранить распределение</button>${splitPeople(t).length?'<button id="remove-split" class="danger">Удалить распределение</button>':''}<button id="split-back">Назад</button>`);$('#split-equal').onclick=()=>{capture();mode='equal';draw();};$('#split-manual').onclick=()=>{capture();if(mode==='equal'){const a=shares();ps.forEach((p,i)=>p.amountInput=String(a[i]/100));}mode='manual';draw();};$('#add-person').onclick=()=>{capture();if(ps.length>=30)return;ps.push({id:uid(),name:'',amount:0});draw();};modal.querySelectorAll('[data-remove-person]').forEach(b=>b.onclick=()=>{capture();ps.splice(Number(b.dataset.removePerson),1);draw();});modal.querySelectorAll('.split-person input').forEach(e=>e.oninput=()=>{capture();refresh();});$('#split-back').onclick=()=>detail(id);$('#split-save').onclick=async()=>{capture();refresh();if($('#split-save').disabled)return;const a=shares();if(await change(s=>{const x=s.transactions.find(x=>x.id===id);x.split=ps.map((p,i)=>({id:p.id,name:p.name.trim(),amount:a[i]}));x.expectedCompensation=false;validateSplit(x);}))detail(id);};const remove=$('#remove-split');if(remove)remove.onclick=async()=>{if(confirm('Удалить распределение?')&&await change(s=>{const x=s.transactions.find(x=>x.id===id);x.split=[];x.expectedCompensation=false;}))detail(id);};refresh();}draw();}
+function participantPayment(id,pid){const t=state.transactions.find(x=>x.id===id),p=t&&splitPeople(t).find(x=>x.id===pid);if(!p||shareRemaining(t,p)<=0)return;const left=shareRemaining(t,p);show(`<div class="row"><h2>Возврат от участника</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><strong>${esc(p.name)}</strong><small>Осталось вернуть ${money(left)}</small><form id="person-payment"><label>Сумма возврата</label><input name="amount" inputmode="decimal" required value="${left/100}"><label>Дата возврата</label><input name="date" type="date" required min="${esc(t.date)}" value="${today()}"><button class="primary" style="margin-top:16px">Подтвердить</button></form><button id="payment-back">Назад</button>`);$('#payment-back').onclick=()=>detail(id);$('#person-payment').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),amount=cents(f.get('amount')),date=f.get('date');if(!valid(amount)||amount>left||!date||date<t.date){alert('Проверь сумму и дату возврата');return;}if(await change(s=>{const x=s.transactions.find(x=>x.id===id);x.adjustments.push({id:uid(),amount,date,participantId:pid});validateSplit(x);}))detail(id);};}
+
 function render() {
   const ts = [...state.transactions].sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
   const debts = ts.filter(t => t.type === 'debt');
   const pending = ts.filter(awaitingCompensation);
-  const pendingTotal = pending.reduce((s, t) => s + remain(t), 0);
+  const pendingTotal = pending.reduce((s, t) => s + pendingAmount(t), 0);
   const sum = dir => debts.filter(t => t.direction === dir).reduce((s, t) => s + remain(t), 0);
   $('#nav').innerHTML = tabs.map(([id, i, n]) => `<button data-tab="${id}" class="${tab === id ? 'active' : ''}" ${tab === id ? 'aria-current="page"' : ''}>${i}<span>${n}</span></button>`).join('');
 
   if (tab === 'home') {
     const { exp, comp, inc } = totals(d => d.slice(0, 7) === today().slice(0, 7));
-    main.innerHTML = `<h1>Финансы</h1><div class="card hero"><div class="muted">Чистые расходы за месяц</div><div class="total">${money(exp - comp)}</div><div class="positive">Доходы: ${money(inc)}</div></div><div class="grid"><div class="card"><small>Мне должны</small><h3>${money(sum('given'))}</h3></div><div class="card"><small>Я должен</small><h3>${money(sum('taken'))}</h3></div></div><button class="plus" data-add aria-label="Добавить операцию">${plusIcon}</button>${dailyOperations(ts)}`;
+    main.innerHTML = `${homeHeader()}<div id="home-summary"><div class="card hero"><div class="muted">Чистые расходы за месяц</div><div class="total">${money(exp - comp)}</div><div class="positive">Доходы: ${money(inc)}</div></div><div class="grid"><div class="card"><small>Мне должны</small><h3>${money(sum('given'))}</h3></div><div class="card"><small>Я должен</small><h3>${money(sum('taken'))}</h3></div></div><button class="plus" data-add aria-label="Добавить операцию">${plusIcon}</button></div><div id="home-operations">${dailyOperations(ts)}</div>`;
+    updateSearchResults();
   }
 
   if (tab === 'debts') {
     main.innerHTML = `<div class="row"><h1>Долги</h1><button data-add="debt">+ Добавить</button></div>` +
       ['given', 'taken'].map(d => `<h2>${d === 'given' ? 'Мне должны' : 'Я должен'} · ${money(sum(d))}</h2><div class="card">${debts.filter(t => t.direction === d && remain(t) > 0).map(t => item(t) + (t.due && t.due < today() ? '<small class="negative">Срок истёк</small>' : '')).join('') || '<div class="empty">Нет открытых долгов</div>'}</div>`).join('') +
-      `<h2>Должны скомпенсировать · ${money(pendingTotal)}</h2><div class="card">${pending.map(t => item(t)).join('') || '<div class="empty">Нет ожидаемых компенсаций</div>'}</div><h2>Закрытые</h2><div class="card">${debts.filter(t => !remain(t)).map(item).join('') || '<div class="empty">Нет закрытых долгов</div>'}</div>`;
+      `<h2>Должны скомпенсировать · ${money(pendingTotal)}</h2><div class="card">${pending.map(t => splitPeople(t).length ? pendingSplitCard(t) : item(t)).join('') || '<div class="empty">Нет ожидаемых компенсаций</div>'}</div><h2>Закрытые</h2><div class="card">${debts.filter(t => !remain(t)).map(item).join('') || '<div class="empty">Нет закрытых долгов</div>'}</div>`;
   }
 
   if (tab === 'stats') renderStats();
 
   if (tab === 'settings') {
-    main.innerHTML = `<h1>Настройки</h1><h2>Категории расходов</h2><div class="card">${state.categories.map(c => `<div class="row" style="margin:8px 0"><button data-rename="${esc(c.id)}" style="text-align:left;flex:1;color:var(--text)">${esc(c.icon)} ${esc(c.name)} ✎</button><input aria-label="Показывать ${esc(c.name)}" type="checkbox" data-cat="${esc(c.id)}" ${c.enabled ? 'checked' : ''}></div>`).join('')}<button data-newcat>+ Создать категорию</button><p class="notice">Можешь задать свою иконку для каждой категории. Скрытые категории сохраняются в истории.</p></div><h2>Валюта</h2><div class="card"><select id="currency">${['RUB', 'USD', 'EUR', 'MDL', 'EGP', 'KZT', 'BYN', 'UAH'].map(c => `<option ${c === state.currency ? 'selected' : ''}>${c}</option>`).join('')}</select><p class="notice">Меняет обозначение валюты, не конвертирует суммы.</p></div><h2>Резервные копии</h2><div class="card"><button data-export>Экспорт JSON</button><button data-csv>Экспорт CSV</button><button data-import>Импорт JSON</button><input type="file" id="importfile" accept=".json,application/json" hidden><p class="notice">Данные хранятся на этом устройстве. Регулярно сохраняй резервную копию в «Файлы».</p></div>`;
+    main.innerHTML = `<h1>Настройки</h1><h2>Категории расходов</h2><div class="card">${state.categories.map(c => `<div class="row" style="margin:8px 0"><button data-rename="${esc(c.id)}" style="text-align:left;flex:1;color:var(--text)">${esc(c.icon)} ${esc(c.name)} ✎</button><input aria-label="Показывать ${esc(c.name)}" type="checkbox" data-cat="${esc(c.id)}" ${c.enabled ? 'checked' : ''}></div>`).join('')}<button data-newcat>+ Создать категорию</button><p class="notice">Можешь задать свою иконку для каждой категории. Скрытые категории сохраняются в истории.</p></div><h2>Шаблоны расходов</h2><div class="card">${templateSettings()}<button data-template-new>+ Создать шаблон</button></div><h2>Валюта</h2><div class="card"><select id="currency">${['RUB', 'USD', 'EUR', 'MDL', 'EGP', 'KZT', 'BYN', 'UAH'].map(c => `<option ${c === state.currency ? 'selected' : ''}>${c}</option>`).join('')}</select><p class="notice">Меняет обозначение валюты, не конвертирует суммы.</p></div><h2>Резервные копии</h2><div class="card"><button data-export>Экспорт JSON</button><button data-csv>Экспорт CSV</button><button data-import>Импорт JSON</button><input type="file" id="importfile" accept=".json,application/json" hidden><p class="notice">Данные хранятся на этом устройстве. Регулярно сохраняй резервную копию в «Файлы».</p></div>`;
   }
 }
 
@@ -475,10 +524,28 @@ function form(t = null, start = 'expense') {
     }
   }
 
+  let templateOpen = false;
   function draw() {
     const cats = state.categories.filter(c => c.enabled || c.id === draft.category);
-    show(`<div class="row"><h2>${t ? 'Редактировать' : 'Новая операция'}</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><div class="segments" id="types">${Object.entries(types).map(([k, n]) => `<button type="button" data-type="${k}" ${t && k !== type ? 'disabled' : ''} class="${k === type ? 'active' : ''}">${n}</button>`).join('')}</div><form id="entry"><label>Сумма</label><input class="amount" name="amount" inputmode="decimal" placeholder="0" value="${esc(draft.amount)}" required><label>Дата</label><input type="date" name="date" value="${esc(draft.date)}" required>${type === 'expense' ? `<label>Категория</label><select name="category"><option value="">📁 Без категории</option>${cats.map(c => categoryOption(c, c.id === draft.category)).join('')}</select>` : type === 'debt' ? `<label>Направление</label><select name="direction"><option value="given" ${draft.direction === 'given' ? 'selected' : ''}>Я дал в долг</option><option value="taken" ${draft.direction === 'taken' ? 'selected' : ''}>Я взял в долг</option></select><label>Имя человека</label><input name="person" value="${esc(draft.person)}" required><label>Срок возврата (необязательно)</label><input type="date" name="due" value="${esc(draft.due)}">` : `<label>Источник дохода</label><input name="person" value="${esc(draft.person)}" placeholder="Зарплата, стипендия…">`}<label>Комментарий</label><input name="note" value="${esc(draft.note)}" placeholder="Например: обед, поездка, подписка"><div style="margin-top:20px"><button class="primary">Сохранить</button></div></form>`);
+    show(`<div class="row"><h2>${t ? 'Редактировать' : 'Новая операция'}</h2>${!t&&type==='expense'?`<button type="button" id="entry-templates" class="tool-icon" aria-label="Шаблоны">${bookmarkIcon}</button>`:''}<button data-close class="modal-close" aria-label="Закрыть">✕</button></div>${!t&&type==='expense'&&templateOpen?entryTemplatePanel():''}<div class="segments" id="types">${Object.entries(types).map(([k, n]) => `<button type="button" data-type="${k}" ${t && k !== type ? 'disabled' : ''} class="${k === type ? 'active' : ''}">${n}</button>`).join('')}</div><form id="entry"><label>Сумма</label><input class="amount" name="amount" inputmode="decimal" placeholder="0" value="${esc(draft.amount)}" required><label>Дата</label><input type="date" name="date" value="${esc(draft.date)}" required>${type === 'expense' ? `<label>Категория</label><select name="category"><option value="">📁 Без категории</option>${cats.map(c => categoryOption(c, c.id === draft.category)).join('')}</select>` : type === 'debt' ? `<label>Направление</label><select name="direction"><option value="given" ${draft.direction === 'given' ? 'selected' : ''}>Я дал в долг</option><option value="taken" ${draft.direction === 'taken' ? 'selected' : ''}>Я взял в долг</option></select><label>Имя человека</label><input name="person" value="${esc(draft.person)}" required><label>Срок возврата (необязательно)</label><input type="date" name="due" value="${esc(draft.due)}">` : `<label>Источник дохода</label><input name="person" value="${esc(draft.person)}" placeholder="Зарплата, стипендия…">`}<label>Комментарий</label><input name="note" value="${esc(draft.note)}" placeholder="Например: обед, поездка, подписка" autocomplete="off">${type==='expense'?'<div id="quick-notes"></div>':''}<div style="margin-top:20px"><button class="primary">Сохранить</button></div></form>`);
 
+    const templateBtn = $('#entry-templates');
+    if(templateBtn) templateBtn.onclick=()=>{capture();templateOpen=!templateOpen;draw();};
+    modal.querySelectorAll('[data-use-template]').forEach(b=>b.onclick=()=>{
+      capture();const v=state.templates.find(x=>x.id===b.dataset.useTemplate);if(!v)return;
+      draft.category=v.category;draft.note=v.note;if(v.amount!==null)draft.amount=String(v.amount/100);draft.date=today();templateOpen=false;draw();
+    });
+    const saveTemplate=$('#save-entry-template');
+    if(saveTemplate) saveTemplate.onclick=async()=>{
+      capture();const name=$('#entry-template-name').value.trim();const a=draft.amount.trim()?cents(draft.amount):null;
+      if(!name||a!==null&&!valid(a)){alert('Укажи название и корректную сумму или оставь сумму пустой.');return;}
+      if(await change(st=>st.templates.push({id:uid(),name,category:draft.category,note:draft.note.trim(),amount:a}))){templateOpen=false;draw();}
+    };
+    if(type==='expense'){
+      const cat=$('#entry [name="category"]'), note=$('#entry [name="note"]');
+      const refresh=()=>{const suggestions=quickNotes(cat.value,note.value);$('#quick-notes').innerHTML=suggestions.length?`<small>Часто используемые</small><div class="quick-chips">${suggestions.map(n=>`<button type="button" data-note="${esc(n)}">${esc(n)}</button>`).join('')}</div>`:'';$('#quick-notes').querySelectorAll('button').forEach(b=>b.onclick=()=>{note.value=b.dataset.note;refresh();});};
+      cat.onchange=refresh;note.oninput=refresh;refresh();
+    }
     function switchType(k) {
       if (t || k === type) return;
       capture();
@@ -503,7 +570,7 @@ function form(t = null, start = 'expense') {
       e.preventDefault();
       capture();
       const amount = cents(draft.amount);
-      if (!valid(amount) || amount < (t ? rep(t) : 0) || (t?.adjustments || []).some(a => a.date < draft.date)) {
+      if (!valid(amount) || amount < (t ? Math.max(rep(t),splitTotal(t)+unassignedRefunds(t)) : 0) || (t?.adjustments || []).some(a => a.date < draft.date)) {
         alert('Проверь сумму: она должна быть положительной и не меньше уже возвращённой.');
         return;
       }
@@ -523,6 +590,7 @@ function form(t = null, start = 'expense') {
         direction: type === 'debt' ? draft.direction : '',
         note: draft.note.trim(),
         expectedCompensation: type === 'expense' && t?.expectedCompensation === true,
+        split: t?.split || [],
         adjustments: t?.adjustments || []
       };
       if (await change(s => {
@@ -543,10 +611,12 @@ function detail(id) {
   const pending = awaitingCompensation(t);
   const compensationStatus = t.type === 'expense' && rep(t) > 0
     ? `<p class="${remain(t) === 0 ? 'positive' : 'muted'}"><strong>${remain(t) === 0 ? 'Скомпенсировано' : 'Частично возмещено'}</strong></p>` : '';
-  const pendingControl = t.type === 'expense' && remain(t) > 0
+  const pendingControl = t.type === 'expense' && remain(t) > 0 && !splitPeople(t).length
     ? `<div class="comp-expect">${pending ? `<p class="comp-pending">Ожидается компенсация: <strong>${money(remain(t))}</strong></p>` : ''}<button type="button" class="comp-toggle" data-expect aria-pressed="${pending}">${pending ? 'Отменить ожидание компенсации' : 'Должны скомпенсировать'}</button><small>Расход уменьшится только после фактического возврата денег.</small></div>` : '';
-  show(`<div class="row"><h2>${esc(types[t.type])}</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><div class="hero"><small>${esc(title)}</small><div class="total">${money(t.amount)}</div><small>${datefmt(t.date)}</small></div>${t.type === 'expense' ? `<p>Категория: <strong>${esc(catDisplay(t))}</strong></p>` : ''}${t.note && t.type !== 'expense' ? `<p class="wrap">${esc(t.note)}</p>` : ''}${t.type === 'debt' ? `<p>Срок возврата: ${datefmt(t.due)}</p><p>${t.direction === 'given' ? 'Мне должны' : 'Я должен'}</p>` : ''}${compensationStatus}${pendingControl}${t.type !== 'income' ? `<p>Возвращено: ${money(rep(t))}</p><p><strong>Остаток: ${money(remain(t))}</strong></p>${(t.adjustments || []).map(a => `<div class="row"><small>${datefmt(a.date)} · ${money(a.amount)}</small><button data-undo="${esc(a.id)}">Отменить</button></div>`).join('')}${remain(t) ? `<button class="primary" data-full>${t.type === 'expense' ? 'Скомпенсировано' : 'Долг возвращён'}</button><button data-partial style="width:100%">Частичный возврат</button>` : ''}` : ''}<div class="actions"><button data-edit>Редактировать</button><button class="danger" data-delete>Удалить</button></div>`);
+  show(`<div class="row"><h2>${esc(types[t.type])}</h2><button data-close class="modal-close" aria-label="Закрыть">✕</button></div><div class="hero"><small>${esc(title)}</small><div class="total">${money(t.amount)}</div><small>${datefmt(t.date)}</small></div>${t.type === 'expense' ? `<p>Категория: <strong>${esc(catDisplay(t))}</strong></p>` : ''}${t.note && t.type !== 'expense' ? `<p class="wrap">${esc(t.note)}</p>` : ''}${t.type === 'debt' ? `<p>Срок возврата: ${datefmt(t.due)}</p><p>${t.direction === 'given' ? 'Мне должны' : 'Я должен'}</p>` : ''}${compensationStatus}${pendingControl}${t.type==='expense'?splitDetail(t):''}${t.type !== 'income' ? `<p>Возвращено: ${money(rep(t))}</p><p><strong>Остаток: ${money(remain(t))}</strong></p>${(t.adjustments || []).map(a => `<div class="row"><small>${datefmt(a.date)} · ${money(a.amount)}${a.participantId?' · '+esc(splitPeople(t).find(p=>p.id===a.participantId)?.name||''):''}</small><button data-undo="${esc(a.id)}">Отменить</button></div>`).join('')}${remain(t) && !splitPeople(t).length ? `<button class="primary" data-full>${t.type === 'expense' ? 'Скомпенсировано' : 'Долг возвращён'}</button><button data-partial style="width:100%">Частичный возврат</button>` : ''}` : ''}<div class="actions"><button data-edit>Редактировать</button><button class="danger" data-delete>Удалить</button></div>`);
 
+  const splitBtn=$('#edit-split');if(splitBtn)splitBtn.onclick=()=>splitEditor(t.id);
+  modal.querySelectorAll('[data-pay-person]').forEach(b=>b.onclick=()=>participantPayment(t.id,b.dataset.payPerson));
   const expect = modal.querySelector('[data-expect]');
   if (expect) expect.onclick = async () => {
     if (await change(s => {
@@ -609,6 +679,7 @@ function category(id) {
       if (await change(s => {
         s.categories = s.categories.filter(x => x.id !== id);
         s.transactions.forEach(t => { if (t.category === id) t.category = ''; });
+        s.templates.forEach(t => { if(t.category===id)t.category=''; });
       })) closeModal();
     };
   }
@@ -648,7 +719,7 @@ function download(name, content, mime) {
 function csv() {
   const q = v => '"' + String(v ?? '').replace(/^[=+@-]/, "'$&").replace(/"/g, '""') + '"';
   const rows = [['Тип', 'Дата', 'Категория', 'Имя', 'Сумма', 'Возвращено', 'Остаток', 'Срок', 'Комментарий', 'Валюта', 'Ожидается компенсация']];
-  for (const t of state.transactions) rows.push([types[t.type], t.date, t.type === 'expense' ? catDisplay(t) : '', t.person, t.amount / 100, rep(t) / 100, remain(t) / 100, t.due, t.note, state.currency, awaitingCompensation(t) ? remain(t) / 100 : 0]);
+  for (const t of state.transactions) rows.push([types[t.type], t.date, t.type === 'expense' ? catDisplay(t) : '', t.person, t.amount / 100, rep(t) / 100, remain(t) / 100, t.due, t.note, state.currency, pendingAmount(t) / 100]);
   download('finance-' + today() + '.csv', '\ufeff' + rows.map(r => r.map(q).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
 }
 
@@ -673,6 +744,8 @@ function validate(s) {
     }
     if (rep(t) > t.amount || (t.type === 'income' && rep(t))) throw Error('Некорректная сумма возврата');
   }
+  const ti=new Set();for(const v of migrated.templates){if(!str(v.id)||ti.has(v.id)||!str(v.name)||!v.name.trim()||!str(v.category)||!str(v.note)||(v.amount!==null&&!valid(v.amount)))throw Error('Некорректный шаблон');ti.add(v.id);}
+  for(const t of migrated.transactions) validateSplit(t);
   return migrated;
 }
 
@@ -684,7 +757,14 @@ document.addEventListener('click', e => {
   if (!b) return;
   const d = b.dataset;
   if ('close' in d) closeModal();
-  if (d.tab) { tab = d.tab; render(); }
+  if ('searchToggle' in d) {searchOpen=!searchOpen;if(!searchOpen)searchQuery='';render();if(searchOpen)$('#home-search')?.focus();return;}
+  if ('filterToggle' in d) {filterOpen=!filterOpen;render();return;}
+  if ('filterReset' in d) {homeFilters=emptyFilters();searchQuery='';render();return;}
+  if ('filterApply' in d) {filterOpen=false;render();return;}
+  if ('templateNew' in d) templateEditor();
+  if (d.templateEdit) templateEditor(d.templateEdit);
+  if (d.pendingPerson) participantPayment(d.pendingTransaction,d.pendingPerson);
+  if (d.tab) { if(d.tab!=='home'){searchOpen=false;filterOpen=false;searchQuery='';homeFilters=emptyFilters();} tab = d.tab; render(); }
   if (d.statsShift) { const m=shiftMonth(statsMonth,Number(d.statsShift)); if(statMonths().includes(m)){statsMonth=m;renderStats();} }
   if (d.statsMode && ['net','gross'].includes(d.statsMode)) { statsMode=d.statsMode;renderStats(); }
   if (d.statsDay) statsDrilldown('day',d.statsDay);
@@ -699,6 +779,7 @@ document.addEventListener('click', e => {
 
 document.addEventListener('change', async e => {
   const el = e.target;
+  if(el.dataset.homeFilter){homeFilters[el.dataset.homeFilter]=el.value;updateSearchResults();}
   if (el.id === 'stats-month' && statMonths().includes(el.value)) { statsMonth=el.value;renderStats(); }
   if (el.id === 'currency') {
     const value = el.value;
